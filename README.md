@@ -1,6 +1,6 @@
 # BLK PHX LABS Intelligence Engine
 
-An autonomous biotech intelligence pipeline that scrapes Google Alerts, ranks and analyzes articles with a three-pass Gemini RAG engine, and publishes a spoken audio/video briefing to [blkphxlabs.com/briefing](https://blkphxlabs.com/briefing/) — daily at 6 AM.
+An autonomous biotech intelligence pipeline that scrapes Google Alerts, ranks and analyzes articles with a three-pass Gemini RAG engine, and publishes a spoken audio/video briefing to [blkphxlabs.com/briefing](https://blkphxlabs.com/briefing/) on Tuesdays and Thursdays.
 
 ```
 Gmail (Google Alerts)
