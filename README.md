@@ -154,6 +154,24 @@ Apps Script editor → Project Settings → Script Properties → Add property
 
 ---
 
+## Instagram (weekly, approve first)
+
+Thursday's briefing is the week's @blkphxlabs Reel. The run saves its caption and the video's MD5 to
+`instagram/pending/<date>.json` in the working bucket and adds a signed **Post it** link to the Discord
+Reel message (valid 48 h). The link opens `labmind-instagram-approve`, an HTTP function: GET shows a
+confirm page, and only its button (POST) publishes, so Discord's link preview can't post anything. It
+refuses links that are expired or tampered with, a video that a newer briefing has replaced, and a
+second post for the same date (`instagram/posted/<date>.json`). @spamzy4l gets a collaborator invite.
+
+| Secret | Used by |
+|---|---|
+| `labmind-instagram-token-blkphxlabs` | approve function: system-user token from the BLK PHX LABS Publisher Meta app (never expires) |
+| `labmind-instagram-approve-key` | both functions: HMAC key for the Post-it links |
+
+Code: `cloud-function/instagram.py` and `approve_post` in `main.py`; deployed by `scripts/deploy.sh`.
+
+---
+
 ## Pipeline Versions
 
 | Version | Key Changes |

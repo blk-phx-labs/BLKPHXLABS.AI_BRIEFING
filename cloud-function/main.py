@@ -42,6 +42,7 @@ from zoneinfo import ZoneInfo
 from bs4 import BeautifulSoup
 
 import video
+import instagram
 from xml.etree import ElementTree
 
 
@@ -55,6 +56,7 @@ MEMORY_BLOB     = "memory/last_week_facts.json"
 PUBLIC_BUCKET   = "blkphxlabs-briefing"
 BRIEFING_URL    = "https://blkphxlabs.com/briefing/"
 PRIVATE_PREFIX  = "private/notes/"   # in the working bucket; never public
+OPS_BUCKET      = "labmind-briefing-ops"
 
 # Pass 1 reads the whole context, so this is what the model actually sees (~8-10 fragments).
 RAG_CONTEXT_CHAR_LIMIT = 14000
@@ -875,13 +877,24 @@ def linkedin_post(briefing: dict) -> str:
     return "\n".join(lines)[:2800]
 
 
-def discord_reel(briefing: dict) -> dict:
+def discord_reel(briefing: dict, approve: Optional[Tuple[str, int]] = None) -> dict:
     tags = featured_companies(briefing)
+    if approve:
+        link, expires = approve
+        until = datetime.datetime.fromtimestamp(expires, ZoneInfo("America/New_York"))
+        # Angle brackets stop Discord from unfurling (fetching) the link.
+        head = ("**This week's Reel** for @blkphxlabs. Watch it, then approve:\n"
+                f"**Post it:** <{link}>\n"
+                f"(opens a confirm page; link works until {until:%a %b} {until.day}, "
+                f"{until.strftime('%I').lstrip('0')} {until:%p} ET)\n"
+                f"@{INSTAGRAM_COLLAB} gets a collaborator invite to accept.\n")
+    else:
+        head = ("**Today's Reel** (not this week's Instagram post; that's Thursday's). "
+                "To post it anyway, save the video and post it on @blkphxlabs as a Reel.\n")
     return {"content": (
-        "**Today's Reel**: save the video, then post it on @blkphxlabs as a Reel.\n"
-        f"Tag people → **Invite collaborator** → @{INSTAGRAM_COLLAB}, and accept the invite from that account.\n"
+        head
         + (f"Worth tagging: {', '.join(tags)}\n" if tags else "")
-        + "Caption (tap and hold to copy):\n"
+        + "Caption:\n"
         f"```\n{instagram_caption(briefing)}\n```")[:2000]}
 
 
@@ -911,6 +924,27 @@ def discord_summary(briefing: dict) -> dict:
             "footer": {"text": f"Confidence: {conf.get('level', '?')} | {briefing['source_count']} sources"},
         }],
     }
+
+
+def stage_instagram(bucket, briefing: dict, video_blob, now: datetime.datetime) -> Optional[Tuple[str, int]]:
+    """On the weekly post day, saves the caption + video fingerprint and returns the signed approve link.
+    Anything missing (not Thursday, no key, no URL) means no link; it never breaks the run."""
+    import os
+    if now.weekday() != instagram.POST_WEEKDAY:
+        return None
+    key, base = os.environ.get("INSTAGRAM_APPROVE_KEY"), os.environ.get("APPROVE_URL")
+    if not key or not base:
+        print("[INSTAGRAM] APPROVE_URL or INSTAGRAM_APPROVE_KEY not set; no Post-it link this week")
+        return None
+    try:
+        if not video_blob.md5_hash:
+            video_blob.reload()
+        instagram.stage_post(bucket, briefing["date"], instagram_caption(briefing), video_blob.md5_hash)
+        print(f"[INSTAGRAM] Staged {briefing['date']} for approval")
+        return instagram.approve_link(base, key, briefing["date"])
+    except Exception as e:
+        print(f"[INSTAGRAM] Staging failed: {type(e).__name__}: {redact(str(e))[:200]}")
+        return None
 
 
 def redact(text: str) -> str:
@@ -1002,7 +1036,8 @@ def generate_content(cloud_event):
         # Publish: only these three files are public, and only in PUBLIC_BUCKET.
         public_bucket = storage_client.bucket(PUBLIC_BUCKET)
         public_bucket.blob("latest_briefing.mp3").upload_from_filename(audio_path, content_type='audio/mpeg')
-        public_bucket.blob("latest_briefing.mp4").upload_from_filename(output_video, content_type='video/mp4')
+        video_blob = public_bucket.blob("latest_briefing.mp4")
+        video_blob.upload_from_filename(output_video, content_type='video/mp4')
 
         video_url     = f"https://storage.googleapis.com/{PUBLIC_BUCKET}/latest_briefing.mp4?v={ts}"
         audio_url     = f"https://storage.googleapis.com/{PUBLIC_BUCKET}/latest_briefing.mp3?v={ts}"
@@ -1023,8 +1058,10 @@ def generate_content(cloud_event):
         except Exception:
             pass
 
+        approve = stage_instagram(bucket, briefing, video_blob, now)
+
         notify_discord(discord_summary(briefing))
-        notify_discord(discord_reel(briefing), file_path=output_video)
+        notify_discord(discord_reel(briefing, approve), file_path=output_video)
         notify_discord(discord_linkedin(briefing))
         print("[PIPELINE] ===== SUCCESS =====")
 
@@ -1035,3 +1072,88 @@ def generate_content(cloud_event):
         import traceback
         traceback.print_exc()
         raise
+
+
+# ============================================================
+# 9. INSTAGRAM APPROVAL (separate HTTP function, entry point approve_post)
+# ============================================================
+_PAGE = """<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex">
+<title>LabMind: {title}</title>
+<style>body{{font:16px/1.5 system-ui,sans-serif;max-width:640px;margin:2rem auto;padding:0 1rem;color:#111}}
+pre{{white-space:pre-wrap;background:#f4f4f4;padding:.75rem;border-radius:6px;font-size:14px}}
+button{{font:inherit;padding:.6rem 1.2rem;border:0;border-radius:6px;background:#E8520A;color:#fff;cursor:pointer}}
+.muted{{color:#666;font-size:14px}}</style></head><body><h1>{title}</h1>{body}</body></html>"""
+
+
+def _page(title: str, body: str, status: int = 200):
+    return (_PAGE.format(title=html.escape(title), body=body), status,
+            {"Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store"})
+
+
+@functions_framework.http
+def approve_post(request):
+    """GET: confirm page for one staged Reel. POST (the page's button): publish it to @blkphxlabs."""
+    import os
+    args = request.form if request.method == "POST" else request.args
+    date, expires, sig = args.get("d", ""), args.get("e", ""), args.get("s", "")
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date):
+        return _page("Link not valid", "<p>This link is malformed.</p>", 400)
+    key = os.environ.get("INSTAGRAM_APPROVE_KEY", "")
+    problem = instagram.check_signature(key, date, expires, sig) if key else "approval key not configured"
+    if problem:
+        return _page("Link not valid", f"<p>{html.escape(problem.capitalize())}. Nothing was posted.</p>", 403)
+
+    ops = storage_client.bucket(OPS_BUCKET)
+    staged = instagram.load_staged(ops, date)
+    if not staged:
+        return _page("Nothing to post", f"<p>No Reel is staged for {date}.</p>", 404)
+
+    posted_blob = ops.blob(f"{instagram.POSTED_PREFIX}{date}.json")
+    if posted_blob.exists():
+        done = json.loads(posted_blob.download_as_string())
+        link = html.escape(done.get("permalink") or "")
+        if link:
+            return _page("Already posted", f'<p>Posted: <a href="{link}">{link}</a></p>')
+        return _page("Already in progress",
+                     "<p>A post for this date is being published or stopped midway; check Discord.</p>")
+
+    public_video = storage_client.bucket(PUBLIC_BUCKET).blob("latest_briefing.mp4")
+    video_url = f"https://storage.googleapis.com/{PUBLIC_BUCKET}/latest_briefing.mp4?v={staged['staged_at']}"
+    hidden = "".join(f'<input type="hidden" name="{n}" value="{html.escape(v)}">'
+                     for n, v in (("d", date), ("e", expires), ("s", sig)))
+
+    if request.method != "POST":
+        return _page(f"Post {date} to @{instagram.IG_USERNAME}?",
+                     f'<p><a href="{html.escape(video_url)}">Watch the video</a></p>'
+                     f"<p>Caption:</p><pre>{html.escape(staged['caption'])}</pre>"
+                     f'<form method="post">{hidden}<button type="submit">Post to @{instagram.IG_USERNAME}</button></form>'
+                     '<p class="muted">Publishing takes about a minute; keep this page open.</p>')
+
+    dry_run = request.form.get("dry") == "1"
+    public_video.reload()
+    if public_video.md5_hash != staged["video_md5"]:
+        return _page("Not posted", "<p>A newer briefing replaced this video since the link was made, "
+                                   "so nothing was posted. Use the newest Post-it link instead.</p>", 409)
+    if not dry_run and not instagram.claim(ops, date):
+        return _page("Already in progress", "<p>Another click is already publishing this Reel.</p>", 409)
+    try:
+        result = instagram.publish_reel(os.environ["INSTAGRAM_TOKEN"], video_url, staged["caption"],
+                                        dry_run=dry_run)
+    except Exception as e:
+        if not dry_run:
+            instagram.release(ops, date)
+        reason = redact(f"{type(e).__name__}: {e}")[:300]
+        print(f"[INSTAGRAM] Publish failed for {date}: {reason}")
+        notify_discord({"content": f"Instagram post for {date} failed: `{reason}`. The link still works for a retry."})
+        return _page("Not posted", f"<p>Instagram refused it: {html.escape(reason)}</p>"
+                                   "<p>The link still works; you can try again.</p>", 502)
+    if dry_run:
+        return _page("Dry run OK", f"<p>Instagram processed the video (container {html.escape(result['container'])}). "
+                                   "Nothing was published.</p>")
+    instagram.record(ops, date, result)
+    print(f"[INSTAGRAM] Posted {date}: {result.get('permalink')}")
+    notify_discord({"content": f"Posted to @{instagram.IG_USERNAME}: {result.get('permalink')}"
+                               + ("" if result.get("collaborator") else " (without the @spamzy4l collaborator invite)")})
+    link = html.escape(result.get("permalink", ""))
+    return _page("Posted", f'<p>Live on @{instagram.IG_USERNAME}: <a href="{link}">{link}</a></p>')
