@@ -34,6 +34,27 @@ command -v gcloud >/dev/null 2>&1 || fail "gcloud CLI not found"
 
 gcloud config set project "$PROJECT_ID"
 
+# ---- Instagram approve endpoint (the weekly "Post it" link) ----
+# Public URL, but every request needs an HMAC-signed, expiring link; GET only shows a confirm page.
+APPROVE_FUNCTION="labmind-instagram-approve"
+log "Deploying $APPROVE_FUNCTION to $REGION..."
+gcloud functions deploy "$APPROVE_FUNCTION" \
+  --gen2 \
+  --runtime="$RUNTIME" \
+  --region="$REGION" \
+  --source="./cloud-function" \
+  --entry-point="approve_post" \
+  --trigger-http \
+  --allow-unauthenticated \
+  --memory="512Mi" \
+  --timeout="300s" \
+  --max-instances=2 \
+  --set-secrets="INSTAGRAM_TOKEN=labmind-instagram-token-blkphxlabs:latest,INSTAGRAM_APPROVE_KEY=labmind-instagram-approve-key:latest,DISCORD_WEBHOOK_URL=discord-webhook-url:latest" \
+  --quiet
+APPROVE_URL="$(gcloud functions describe "$APPROVE_FUNCTION" --region="$REGION" --format='value(serviceConfig.uri)')"
+[[ -n "$APPROVE_URL" ]] || fail "Could not read the approve function's URL"
+log "Approve endpoint: $APPROVE_URL"
+
 log "Deploying $FUNCTION_NAME to $REGION..."
 
 gcloud functions deploy "$FUNCTION_NAME" \
@@ -47,8 +68,8 @@ gcloud functions deploy "$FUNCTION_NAME" \
   --trigger-event-filters="type=google.cloud.storage.object.v1.finalized" \
   --trigger-event-filters="bucket=${BUCKET_NAME}" \
   --trigger-location="us" \
-  --set-env-vars="GCP_PROJECT=${PROJECT_ID}" \
-  --set-secrets="GEMINI_API_KEY=${GEMINI_SECRET}:latest,WEBHOOK_SECRET=briefing-webhook-secret:latest,DISCORD_WEBHOOK_URL=discord-webhook-url:latest" \
+  --set-env-vars="GCP_PROJECT=${PROJECT_ID},APPROVE_URL=${APPROVE_URL}" \
+  --set-secrets="GEMINI_API_KEY=${GEMINI_SECRET}:latest,WEBHOOK_SECRET=briefing-webhook-secret:latest,DISCORD_WEBHOOK_URL=discord-webhook-url:latest,INSTAGRAM_APPROVE_KEY=labmind-instagram-approve-key:latest" \
   --quiet
 
 log "Deployment complete."
